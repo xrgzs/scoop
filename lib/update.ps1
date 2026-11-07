@@ -302,6 +302,9 @@ function restore_app($ctx) {
         $original_dir = $dir
         try {
             $dir = link_current $dir
+            $install = install_info $ctx.app $old_version $ctx.global
+            $app = $ctx.app
+            $bucket = $install.bucket
             link_app $old_manifest $dir $original_dir $persist_dir $ctx.global $ctx.architecture
         } catch {
             warn "'$app' ($old_version) was restored, but its links could not be recreated: $($_.Exception.Message)"
