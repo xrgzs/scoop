@@ -295,3 +295,38 @@ Describe 'setup_proxy' -Tag 'Scoop' {
         Should -Invoke warn -Times 2
     }
 }
+
+Describe 'Get-DownloadUserAgent' -Tag 'Scoop' {
+    BeforeAll {
+        Mock Get-UserAgent { 'Scoop-Test' }
+        Mock Get-GitHubToken { }
+        Mock get_config { }
+    }
+
+    It 'uses the curl agent for <url>' -TestCases @(
+        @{ url = 'https://mirror.lzu.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe' }
+        @{ url = 'https://mirrors.cernet.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe#/dl.7z' }
+    ) {
+        Get-DownloadUserAgent $url | Should-Be 'curl/7.68.0'
+    }
+
+    It 'keeps the Scoop agent for <url>' -TestCases @(
+        @{ url = 'https://www.wireshark.org/download/win64/Wireshark-5.0.0-x64.exe' }
+        @{ url = 'https://notedu.cn.example.com/file.exe' }
+        @{ url = 'not a valid url' }
+    ) {
+        Get-DownloadUserAgent $url | Should-Be 'Scoop-Test'
+    }
+
+    It 'sets the request agent through url_replace' {
+        Mock url_replace { 'https://mirror.lzu.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe' }
+        (New-DownloadRequest 'https://www.wireshark.org/download/win64/Wireshark-5.0.0-x64.exe#/dl.7z').UserAgent | Should-Be 'curl/7.68.0'
+    }
+
+    It 'adds a per-URL aria2 agent only for .edu.cn mirrors' -TestCases @(
+        @{ url = 'https://mirrors.cernet.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe'; option = 'user-agent=curl/7.68.0' }
+        @{ url = 'https://example.com/tool.zip'; option = $null }
+    ) {
+        Get-Aria2UserAgentOption $url | Should-Be $option
+    }
+}

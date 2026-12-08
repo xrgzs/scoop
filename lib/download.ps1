@@ -97,7 +97,7 @@ function New-DownloadRequest ($url, $cookies) {
     $reqUrl = url_replace(($url -split '#')[0])
     $wreq = [Net.WebRequest]::Create($reqUrl)
     if ($wreq -is [Net.HttpWebRequest]) {
-        $wreq.UserAgent = Get-UserAgent
+        $wreq.UserAgent = Get-DownloadUserAgent $reqUrl
         if (-not ($url -match 'sourceforge\.net' -or $url -match 'portableapps\.com')) {
             $wreq.Referer = strip_filename $url
         }
@@ -420,12 +420,17 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
                 warn "Failed to prepare the download url: $($_.Exception.Message)"
                 $try_url = $url
             }
-            $urlstxt_content += "$(url_replace $try_url)`n"
+            $replaced_url = url_replace $try_url
+            $urlstxt_content += "$replaced_url`n"
             if (!$url.Contains('sourceforge.net')) {
                 $urlstxt_content += "    referer=$(strip_filename $url)`n"
             }
             $urlstxt_content += "    dir=$cachedir`n"
             $urlstxt_content += "    out=$($data.$url.cachename)`n"
+            $ua_option = Get-Aria2UserAgentOption $replaced_url
+            if ($ua_option) {
+                $urlstxt_content += "    $ua_option`n"
+            }
         }
     }
 
@@ -608,6 +613,35 @@ function Get-UserAgent() {
         default { '' }
     }
     return "Scoop/1.0 (+http://scoop.sh/) PowerShell/$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor) (Windows NT $([System.Environment]::OSVersion.Version.Major).$([System.Environment]::OSVersion.Version.Minor); $arch$(if($env:PROCESSOR_ARCHITEW6432 -in 'AMD64','ARM64'){'WOW64; '})$PSEdition)"
+}
+
+function Get-CurlUserAgent() {
+    return 'curl/7.68.0'
+}
+
+# Some *.edu.cn mirrors (e.g. mirror.lzu.edu.cn) reject unknown agents with 403,
+# so downloads from them have to look like curl.
+function Test-CurlUserAgentHost($url) {
+    try {
+        return ([uri]$url).Host -match '\.edu\.cn$'
+    } catch {
+        return $false
+    }
+}
+
+function Get-DownloadUserAgent($url) {
+    if (Test-CurlUserAgentHost $url) {
+        return Get-CurlUserAgent
+    }
+    return Get-UserAgent
+}
+
+# aria2 input files take per-URL options, so only *.edu.cn entries override the global agent
+function Get-Aria2UserAgentOption($url) {
+    if (Test-CurlUserAgentHost $url) {
+        return "user-agent=$(Get-CurlUserAgent)"
+    }
+    return $null
 }
 
 function setup_proxy() {
