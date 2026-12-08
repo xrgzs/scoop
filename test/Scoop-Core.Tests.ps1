@@ -834,3 +834,71 @@ Describe 'lastupdate' -Tag 'Scoop', 'Windows' {
         Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
     }
 }
+
+Describe 'Sync-BucketRepository' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\buckets.ps1"
+    }
+
+    BeforeEach {
+        $script:dirty = $false
+        $script:ahead = 0
+        $script:fetchExit = 0
+        $script:resetCalled = $false
+
+        Mock warn { }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'symbolic-ref' } { 'master' }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'status' } {
+            if ($script:dirty) { ' M bucket/foo.json' }
+        }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'rev-parse' } {
+            if ($ArgumentList -contains '--abbrev-ref') { 'origin/HEAD' } else { 'abc123' }
+        }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'rev-list' } { "$($script:ahead)" }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'fetch' } { $global:LASTEXITCODE = $script:fetchExit }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'reset' } { $script:resetCalled = $true; $global:LASTEXITCODE = 0 }
+    }
+
+    It 'fetches and hard resets the current branch instead of pulling' {
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeTrue
+        Should -Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter {
+            ($ArgumentList -join ' ') -eq 'fetch --force --prune -q origin refs/heads/master:refs/remotes/origin/master'
+        }
+        Should -Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter {
+            ($ArgumentList -join ' ') -eq 'reset --hard -q origin/master'
+        }
+        Should -Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { $ArgumentList -contains 'pull' }
+    }
+
+    It 'warns about local changes and local commits before discarding them' {
+        $script:dirty = $true
+        $script:ahead = 3
+
+        $null = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*local changes*' }
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*3 local commit(s)*' }
+    }
+
+    It 'does not reset when the fetch fails' {
+        $script:fetchExit = 1
+
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeFalse
+        $script:resetCalled | Should-BeFalse
+    }
+
+    It 'skips a detached HEAD without origin/HEAD' {
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'symbolic-ref' } { }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList -contains '--abbrev-ref' } { }
+
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeFalse
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*detached HEAD*' }
+        Should -Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { $ArgumentList[0] -eq 'fetch' }
+    }
+}

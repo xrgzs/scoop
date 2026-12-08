@@ -173,7 +173,7 @@ function Sync-Bucket {
                     Invoke-Git -Path $bucketLoc -ArgumentList @('remote', 'set-url', 'origin', $_u)
                 }
             }
-            Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q')
+            $null = Sync-BucketRepository $name $bucketLoc
             if ($using:Log) {
                 Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
             }
@@ -213,7 +213,7 @@ function Sync-Bucket {
                     Invoke-Git -Path $bucketLoc -ArgumentList @('remote', 'set-url', 'origin', $_u)
                 }
             }
-            Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q')
+            $null = Sync-BucketRepository $name $bucketLoc
             if ($Log) {
                 Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
             }
