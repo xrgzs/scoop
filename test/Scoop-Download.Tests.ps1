@@ -193,3 +193,140 @@ Describe 'Get-GitHubToken' -Tag 'Scoop' {
         & { Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; Get-GitHubToken } | Should-Be 'gho_FROM_CLI'
     }
 }
+
+Describe 'setup_proxy' -Tag 'Scoop' {
+    BeforeEach {
+        Mock get_config { $null }
+        # reset to direct connection so assertions are deterministic
+        [Net.WebRequest]::DefaultWebProxy = [Net.GlobalProxySelection]::Select
+        $env:HTTP_PROXY = $null
+        $env:HTTPS_PROXY = $null
+        $env:ALL_PROXY = $null
+    }
+
+    AfterAll {
+        # restore default proxy behavior after tests
+        [Net.WebRequest]::DefaultWebProxy = [Net.GlobalProxySelection]::Select
+    }
+
+    It 'should set no proxy when config and env vars are unset' {
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://example.org/'
+    }
+
+    It 'should use proxy from PROXY config' {
+        Mock get_config { '127.0.0.1:10808' } -ParameterFilter { $name -eq 'PROXY' }
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://127.0.0.1:10808/'
+    }
+
+    It 'should keep http scheme from env var instead of duplicating it' {
+        $env:HTTP_PROXY = 'http://127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://127.0.0.1:10808/'
+    }
+
+    It 'should keep https scheme from env var' {
+        $env:HTTPS_PROXY = 'https://127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'https://127.0.0.1:10808/'
+    }
+
+    It 'should read ALL_PROXY env var as fallback' {
+        $env:ALL_PROXY = 'http://127.0.0.1:10809'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://127.0.0.1:10809/'
+    }
+
+    It 'should support user:pass credentials in address' {
+        $env:HTTP_PROXY = 'user:pass@127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://127.0.0.1:10808/'
+        ([Net.WebRequest]::DefaultWebProxy.Credentials -as [Net.NetworkCredential]).UserName | Should -Be 'user'
+        ([Net.WebRequest]::DefaultWebProxy.Credentials -as [Net.NetworkCredential]).Password | Should -Be 'pass'
+    }
+
+    It 'should support scheme with credentials (http://user:pass@host)' {
+        $env:HTTP_PROXY = 'http://user:pass@127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'http://127.0.0.1:10808/'
+        ([Net.WebRequest]::DefaultWebProxy.Credentials -as [Net.NetworkCredential]).UserName | Should -Be 'user'
+        ([Net.WebRequest]::DefaultWebProxy.Credentials -as [Net.NetworkCredential]).Password | Should -Be 'pass'
+    }
+
+    It 'should support socks5 scheme on PowerShell 7+' -Skip:($PSVersionTable.PSVersion.Major -lt 7) {
+        $env:ALL_PROXY = 'socks5://127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'socks5://127.0.0.1:10808/'
+    }
+
+    It 'should support socks5h scheme on PowerShell 7+' -Skip:($PSVersionTable.PSVersion.Major -lt 7) {
+        $env:ALL_PROXY = 'socks5h://127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'socks5h://127.0.0.1:10808/'
+    }
+
+    It 'should support socks4 scheme on PowerShell 7+' -Skip:($PSVersionTable.PSVersion.Major -lt 7) {
+        $env:ALL_PROXY = 'socks4://127.0.0.1:10808'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy.GetProxy('http://example.org').AbsoluteUri | Should -Be 'socks4://127.0.0.1:10808/'
+    }
+
+    It 'should disable proxy with none' {
+        $env:HTTP_PROXY = 'none'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy | Should -BeNullOrEmpty
+    }
+
+    It 'should use system default proxy with default' {
+        $env:HTTP_PROXY = 'default'
+        setup_proxy
+        [Net.WebRequest]::DefaultWebProxy | Should -Be ([Net.GlobalProxySelection]::Select)
+    }
+
+    It 'should warn on socks proxy in PowerShell 5.1' -Skip:($PSVersionTable.PSVersion.Major -ge 7) {
+        Mock warn { $true }
+        $env:ALL_PROXY = 'socks5://127.0.0.1:10808'
+        setup_proxy
+        Should -Invoke warn -Times 1
+
+        $env:ALL_PROXY = 'socks4://127.0.0.1:10808'
+        setup_proxy
+        Should -Invoke warn -Times 2
+    }
+}
+
+Describe 'Get-DownloadUserAgent' -Tag 'Scoop' {
+    BeforeAll {
+        Mock Get-UserAgent { 'Scoop-Test' }
+        Mock Get-GitHubToken { }
+        Mock get_config { }
+    }
+
+    It 'uses the curl agent for <url>' -TestCases @(
+        @{ url = 'https://mirror.lzu.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe' }
+        @{ url = 'https://mirrors.cernet.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe#/dl.7z' }
+    ) {
+        Get-DownloadUserAgent $url | Should-Be 'curl/7.68.0'
+    }
+
+    It 'keeps the Scoop agent for <url>' -TestCases @(
+        @{ url = 'https://www.wireshark.org/download/win64/Wireshark-5.0.0-x64.exe' }
+        @{ url = 'https://notedu.cn.example.com/file.exe' }
+        @{ url = 'not a valid url' }
+    ) {
+        Get-DownloadUserAgent $url | Should-Be 'Scoop-Test'
+    }
+
+    It 'sets the request agent through url_replace' {
+        Mock url_replace { 'https://mirror.lzu.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe' }
+        (New-DownloadRequest 'https://www.wireshark.org/download/win64/Wireshark-5.0.0-x64.exe#/dl.7z').UserAgent | Should-Be 'curl/7.68.0'
+    }
+
+    It 'adds a per-URL aria2 agent only for .edu.cn mirrors' -TestCases @(
+        @{ url = 'https://mirrors.cernet.edu.cn/wireshark/win64/Wireshark-5.0.0-x64.exe'; option = 'user-agent=curl/7.68.0' }
+        @{ url = 'https://example.com/tool.zip'; option = $null }
+    ) {
+        Get-Aria2UserAgentOption $url | Should-Be $option
+    }
+}

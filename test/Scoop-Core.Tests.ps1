@@ -79,6 +79,65 @@ Describe 'Get-HelperPath' -Tag 'Scoop' {
     }
 }
 
+Describe 'Get-EffectiveGitProxy' -Tag 'Scoop' {
+    BeforeEach {
+        $env:HTTP_PROXY = $null
+        $env:HTTPS_PROXY = $null
+        $env:ALL_PROXY = $null
+        $env:http_proxy = $null
+        $env:https_proxy = $null
+        $env:all_proxy = $null
+    }
+
+    It 'should return null when PROXY is unset and no env vars are set' {
+        Mock get_config { $null } -ParameterFilter { $name -eq 'PROXY' }
+        Get-EffectiveGitProxy | Should -BeNullOrEmpty
+    }
+
+    It 'should return null for explicit none' {
+        Mock get_config { 'none' } -ParameterFilter { $name -eq 'PROXY' }
+        Get-EffectiveGitProxy | Should -BeNullOrEmpty
+    }
+
+    It 'should use PROXY config with an http scheme by default' {
+        Mock get_config { '127.0.0.1:10808' } -ParameterFilter { $name -eq 'PROXY' }
+        Get-EffectiveGitProxy | Should -Be 'http://127.0.0.1:10808'
+    }
+
+    It 'should preserve an explicit scheme from PROXY config' {
+        Mock get_config { 'socks5h://127.0.0.1:10808' } -ParameterFilter { $name -eq 'PROXY' }
+        Get-EffectiveGitProxy | Should -Be 'socks5h://127.0.0.1:10808'
+    }
+
+    It 'should normalize currentuser credentials for git' {
+        Mock get_config { 'currentuser@127.0.0.1:10808' } -ParameterFilter { $name -eq 'PROXY' }
+        Get-EffectiveGitProxy | Should -Be 'http://:@127.0.0.1:10808'
+    }
+
+    It 'should fall back to HTTP_PROXY env var when config is unset' {
+        Mock get_config { $null } -ParameterFilter { $name -eq 'PROXY' }
+        $env:HTTP_PROXY = 'http://127.0.0.1:10809'
+        Get-EffectiveGitProxy | Should -Be 'http://127.0.0.1:10809'
+    }
+
+    It 'should fall back to HTTPS_PROXY env var when HTTP_PROXY is unset' {
+        Mock get_config { $null } -ParameterFilter { $name -eq 'PROXY' }
+        $env:HTTPS_PROXY = 'https://127.0.0.1:10810'
+        Get-EffectiveGitProxy | Should -Be 'https://127.0.0.1:10810'
+    }
+
+    It 'should prefer PROXY config over env vars' {
+        Mock get_config { '127.0.0.1:10808' } -ParameterFilter { $name -eq 'PROXY' }
+        $env:HTTP_PROXY = 'http://127.0.0.1:9999'
+        Get-EffectiveGitProxy | Should -Be 'http://127.0.0.1:10808'
+    }
+
+    It 'should not throw when resolving the system default proxy' {
+        Mock get_config { $null } -ParameterFilter { $name -eq 'PROXY' }
+        { Get-EffectiveGitProxy } | Should -Not -Throw
+    }
+}
+
 
 Describe 'Test-HelperInstalled' -Tag 'Scoop' {
     It 'should return true if program is installed' {
@@ -773,5 +832,73 @@ Describe 'lastupdate' -Tag 'Scoop', 'Windows' {
 
         ($scoopConfig.'last_update' -ne 'garbage') | Should-BeTrue
         Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
+    }
+}
+
+Describe 'Sync-BucketRepository' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\buckets.ps1"
+    }
+
+    BeforeEach {
+        $script:dirty = $false
+        $script:ahead = 0
+        $script:fetchExit = 0
+        $script:resetCalled = $false
+
+        Mock warn { }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'symbolic-ref' } { 'master' }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'status' } {
+            if ($script:dirty) { ' M bucket/foo.json' }
+        }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'rev-parse' } {
+            if ($ArgumentList -contains '--abbrev-ref') { 'origin/HEAD' } else { 'abc123' }
+        }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'rev-list' } { "$($script:ahead)" }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'fetch' } { $global:LASTEXITCODE = $script:fetchExit }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'reset' } { $script:resetCalled = $true; $global:LASTEXITCODE = 0 }
+    }
+
+    It 'fetches and hard resets the current branch instead of pulling' {
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeTrue
+        Should -Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter {
+            ($ArgumentList -join ' ') -eq 'fetch --force --prune -q origin refs/heads/master:refs/remotes/origin/master'
+        }
+        Should -Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter {
+            ($ArgumentList -join ' ') -eq 'reset --hard -q origin/master'
+        }
+        Should -Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { $ArgumentList -contains 'pull' }
+    }
+
+    It 'warns about local changes and local commits before discarding them' {
+        $script:dirty = $true
+        $script:ahead = 3
+
+        $null = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*local changes*' }
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*3 local commit(s)*' }
+    }
+
+    It 'does not reset when the fetch fails' {
+        $script:fetchExit = 1
+
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeFalse
+        $script:resetCalled | Should-BeFalse
+    }
+
+    It 'skips a detached HEAD without origin/HEAD' {
+        Mock Invoke-Git -ParameterFilter { $ArgumentList[0] -eq 'symbolic-ref' } { }
+        Mock Invoke-Git -ParameterFilter { $ArgumentList -contains '--abbrev-ref' } { }
+
+        $result = Sync-BucketRepository 'main' 'C:\buckets\main'
+
+        $result | Should-BeFalse
+        Should -Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*detached HEAD*' }
+        Should -Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { $ArgumentList[0] -eq 'fetch' }
     }
 }

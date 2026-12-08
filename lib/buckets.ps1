@@ -1,3 +1,5 @@
+. "$PSScriptRoot\mirror.ps1"
+
 $bucketsdir = "$scoopdir\buckets"
 
 function Find-BucketDirectory {
@@ -111,7 +113,7 @@ function list_buckets {
             $bucket.Updated = (Get-Item "$path\bucket" -ErrorAction SilentlyContinue).LastWriteTime
         }
         $bucket.Manifests = Get-ChildItem -Path "$path\bucket" -Filter "*.json" -File -Force -Recurse -ErrorAction SilentlyContinue |
-                Measure-Object | Select-Object -ExpandProperty Count
+        Measure-Object | Select-Object -ExpandProperty Count
         $buckets += [PSCustomObject]$bucket
     }
     ,$buckets
@@ -128,7 +130,7 @@ function add_bucket($name, $repo) {
         warn "The '$name' bucket already exists. To add this bucket again, first remove it by running 'scoop bucket rm $name'."
         return 2
     }
-
+    $repo = url_replace $repo
     $uni_repo = Convert-RepositoryUri -Uri $repo
     if ($null -eq $uni_repo) {
         return 1
@@ -144,7 +146,12 @@ function add_bucket($name, $repo) {
     }
 
     Write-Host 'Checking repo... ' -NoNewline
-    $out = Invoke-Git -ArgumentList @('ls-remote', $repo) 2>&1
+    try {
+        $out = Invoke-Git -ArgumentList @('ls-remote', $repo) -Timeout 100 2>&1
+    } catch {
+        error $_.Exception.Message
+        return 1
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'Error.' -ForegroundColor DarkRed
         error "'$repo' doesn't look like a valid git repository`n`nError given:`n$out"
@@ -152,7 +159,14 @@ function add_bucket($name, $repo) {
     }
     ensure $bucketsdir | Out-Null
     $dir = ensure $dir
-    $out = Invoke-Git -ArgumentList @('clone', $repo, $dir, '-q')
+    try {
+        $out = Invoke-Git -ArgumentList @('clone', $repo, $dir) -Timeout 100
+    } catch {
+        Write-Host 'Error.' -ForegroundColor DarkRed
+        error "Failed to clone '$repo' to '$dir'.`n`nError given:`n$($_.Exception.Message)`n`nPlease check the repository URL or network connection and try again."
+        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        return 1
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'Error.' -ForegroundColor DarkRed
         error "Failed to clone '$repo' to '$dir'.`n`nError given:`n$out`n`nPlease check the repository URL or network connection and try again."
@@ -166,6 +180,40 @@ function add_bucket($name, $repo) {
     }
     success "The $name bucket was added successfully."
     return 0
+}
+
+function Sync-BucketRepository($name, $path) {
+    # A plain 'git pull' fails with "Need to specify how to reconcile divergent branches"
+    # whenever the local branch diverged or the remote was force-pushed, which a bucket
+    # repo has no reason to keep. Fetch and hard reset instead.
+    $ref = Invoke-Git -Path $path -ArgumentList @('symbolic-ref', '--quiet', '--short', 'HEAD') 2>$null
+    if (!$ref) {
+        # detached HEAD, nothing to fast-forward; fall back to the remote default branch
+        $ref = Invoke-Git -Path $path -ArgumentList @('rev-parse', '--abbrev-ref', '--verify', '--quiet', 'origin/HEAD') 2>$null
+        if (!$ref) {
+            warn "The '$name' bucket has a detached HEAD and no origin/HEAD. Skipped."
+            return $false
+        }
+        $ref = $ref -replace '^origin/', ''
+    }
+
+    if (Invoke-Git -Path $path -ArgumentList @('status', '--porcelain')) {
+        warn "The '$name' bucket has local changes. They are discarded when updating."
+    }
+    $local = Invoke-Git -Path $path -ArgumentList @('rev-parse', '--verify', '--quiet', 'HEAD') 2>$null
+    $remote = Invoke-Git -Path $path -ArgumentList @('rev-parse', '--verify', '--quiet', "refs/remotes/origin/$ref") 2>$null
+    if ($local -and $remote) {
+        $unpushed = @(Invoke-Git -Path $path -ArgumentList @('rev-list', '--count', "origin/$ref..HEAD"))
+        if ($unpushed -and [int]$unpushed[0] -gt 0) {
+            warn "The '$name' bucket has $($unpushed[0]) local commit(s). They are discarded when updating."
+        }
+    }
+
+    Invoke-Git -Path $path -ArgumentList @('fetch', '--force', '--prune', '-q', 'origin', "refs/heads/$ref`:refs/remotes/origin/$ref") 2>$null
+    if ($LASTEXITCODE -ne 0) { return $false }
+
+    Invoke-Git -Path $path -ArgumentList @('reset', '--hard', '-q', "origin/$ref") 2>$null
+    return $LASTEXITCODE -eq 0
 }
 
 function rm_bucket($name) {
